@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""Learning Roadmap Agent.
+
+Give it a skill (plus your current level and goal). It researches real,
+current resources on the web with Claude's web search tool, then builds a
+step-by-step roadmap where every task fits in about one hour. The roadmap is
+saved as Markdown, PDF, Word (.docx) and JSON.
+
+Accuracy rules built in:
+  * Resource links may only come from pages Claude actually found during the
+    web search step. The script checks every link against that list and marks
+    anything else as UNVERIFIED instead of silently keeping it.
+  * Optional --check-links does a live HTTP check of every link from your
+    machine and records the result.
+
+Usage:
+  export ANTHROPIC_API_KEY=...        # set locally, never paste it in chat
+  python roadmap_agent.py "Python for data analysis" \
+      --level "I know basic Excel, no programming" \
+      --goal "Analyse sales data with pandas at work" \
+      --hours-per-week 6
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+MODEL = "claude-opus-5-5"
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+# ---------------------------------------------------------------------------
+# Prompts
+# ---------------------------------------------------------------------------
+
+RESEARCH_SYSTEM = """You are the research step of a learning-roadmap agent.
+Your job is to find real, current, high-quality learning resources for the
+skill the user wants to learn, using the web_search and web_fetch tools.
+
+Rules:
+- Only report a URL if it appeared in your search or fetch results in this
+  conversation. Never write a URL from memory.
+- Prefer official documentation, well-known free courses, reputable books
+  (with publisher pages), practice platforms, and project ideas.
+- Note whether each resource is free or paid when the page says so; if you
+  can't tell, say "unknown".
+- Note the date or version when relevant (frameworks change quickly).
+- Cover the whole path from the user's current level to their goal:
+  fundamentals, core skills, practice, projects, and assessment.
+
+Finish with a plain-text research summary: the sub-skills the learner needs,
+in a sensible order, and for each one the best resources you found, each as
+"title | URL | type | free/paid/unknown | one-line why"."""
+
+PLAN_SYSTEM = """You are the planning step of a learning-roadmap agent.
+Turn the research notes into a detailed, step-by-step roadmap.
+
+Rules:
+- Break the skill into phases, and each phase into small tasks.
+- EVERY task must be doable in about one focused hour (45-60 minutes).
+  If something takes longer, split it into several tasks.
+- Each task has a concrete objective, 2-5 short concrete steps, and a
+  deliverable the learner can check (a note, an exercise solved, code run,
+  a quiz passed, a mini project part done).
+- Mix learning, practice and review. Add a review/checkpoint task at the end
+  of every phase, and a capstone project split into 1-hour tasks.
+- Resources: use ONLY URLs from the VERIFIED URL LIST below, copied exactly.
+  If no verified resource fits a task, leave its resources empty rather than
+  inventing one.
+- Start from the learner's stated current level; skip what they already know.
+- Put any assumption you made (e.g. about their background or tools) in
+  "assumptions", and anything you're unsure about in "caveats"."""
+
+ROADMAP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "starting_level": {"type": "string"},
+        "target_outcome": {"type": "string"},
+        "assumptions": {"type": "array", "items": {"type": "string"}},
+        "prerequisites": {"type": "array", "items": {"type": "string"}},
+        "tools_needed": {"type": "array", "items": {"type": "string"}},
+        "phases": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "milestone": {"type": "string"},
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "objective": {"type": "string"},
+                                "steps": {"type": "array", "items": {"type": "string"}},
+                                "deliverable": {"type": "string"},
+                                "minutes": {"type": "integer"},
+                                "resources": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "title": {"type": "string"},
+                                            "url": {"type": "string"},
+                                            "type": {"type": "string"},
+                                            "cost": {"type": "string"},
+                                        },
+                                        "required": ["title", "url", "type", "cost"],
+                                        "additionalProperties": False,
+                                    },
+                                },
+                            },
+                            "required": [
+                                "title", "objective", "steps",
+                                "deliverable", "minutes", "resources",
+                            ],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["name", "goal", "milestone", "tasks"],
+                "additionalProperties": False,
+            },
+        },
+        "next_steps_after_roadmap": {"type": "array", "items": {"type": "string"}},
+        "caveats": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": [
+        "title", "summary", "starting_level", "target_outcome", "assumptions",
+        "prerequisites", "tools_needed", "phases",
+        "next_steps_after_roadmap", "caveats",
+    ],
+    "additionalProperties": False,
+}
+
+
+# ---------------------------------------------------------------------------
+# Claude calls
+# ---------------------------------------------------------------------------
+
+def _client():
+    try:
+        import anthropic
+    except ImportError:
+        sys.exit("Missing dependency: run  pip install -r requirements.txt")
+    return anthropic.Anthropic()
+
+
+def _stream(client, **params):
+    """One streamed request with refusal fallback enabled. Returns the final message."""
+    with client.beta.messages.stream(
+        model=MODEL,
+        betas=[FALLBACK_BETA],
+        fallbacks="default",
+        **params,
+    ) as stream:
+        msg = stream.get_final_message()
+    if msg.stop_reason == "refusal":
+        details = getattr(msg, "stop_details", None)
+        raise RuntimeError(f"Claude declined this request ({details}).")
+    return msg
+
+
+def normalize_url(url: str) -> str:
+    url = url.strip().rstrip(").,;")
+    url = re.sub(r"#.*$", "", url)
+    url = re.sub(r"^http://", "https://", url)
+    url = re.sub(r"^https://www\.", "https://", url)
+    return url.rstrip("/").lower()
+
+
+def collect_urls(content) -> dict[str, str]:
+    """URLs that really appeared in web_search / web_fetch results.
+
+    Returns {normalized_url: "original_url | page title"}.
+    """
+    found: dict[str, str] = {}
+
+    def add(url, title=""):
+        found[normalize_url(url)] = f"{url} | {title}" if title else url
+
+    for block in content:
+        btype = getattr(block, "type", "")
+        if btype == "web_search_tool_result":
+            results = block.content
+            if isinstance(results, list):  # a list on success, an error object otherwise
+                for r in results:
+                    url = getattr(r, "url", None)
+                    if url:
+                        add(url, getattr(r, "title", ""))
+        elif btype == "web_fetch_tool_result":
+            res = block.content
+            url = getattr(res, "url", None)
+            if url:
+                add(url)
+        elif btype == "text":
+            for c in getattr(block, "citations", None) or []:
+                url = getattr(c, "url", None)
+                if url:
+                    add(url, getattr(c, "title", ""))
+    return found
+
+
+def research(client, skill: str, level: str, goal: str, log) -> tuple[str, dict[str, str]]:
+    user = (
+        f"Skill to learn: {skill}\n"
+        f"Learner's current level: {level or 'not stated - assume beginner and say so'}\n"
+        f"Learner's goal: {goal or 'not stated - assume solid practical competence and say so'}\n\n"
+        "Research the best resources and the sub-skills needed."
+    )
+    messages = [{"role": "user", "content": user}]
+    tools = [
+        {"type": "web_search_20260209", "name": "web_search", "max_uses": 12},
+        {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 6},
+    ]
+    verified: dict[str, str] = {}
+    notes = ""
+    for _ in range(6):  # resume paused server-tool turns a few times at most
+        msg = _stream(
+            client,
+            max_tokens=32000,
+            system=RESEARCH_SYSTEM,
+            tools=tools,
+            output_config={"effort": "high"},
+            messages=messages,
+        )
+        verified.update(collect_urls(msg.content))
+        notes += "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+        log(f"  research turn done ({msg.stop_reason}); {len(verified)} source URLs so far")
+        if msg.stop_reason != "pause_turn":
+            break
+        messages.append({"role": "assistant", "content": msg.content})
+    return notes, verified
+
+
+def plan(client, skill, level, goal, hours, notes, verified) -> dict:
+    url_list = "\n".join(f"- {v}" for v in verified.values())
+    user = (
+        f"Skill: {skill}\nCurrent level: {level or 'not stated'}\n"
+        f"Goal: {goal or 'not stated'}\nTime available: {hours} hours per week\n\n"
+        f"RESEARCH NOTES:\n{notes}\n\n"
+        f"VERIFIED URL LIST (the only URLs you may use):\n{url_list}"
+    )
+    msg = _stream(
+        client,
+        max_tokens=64000,
+        system=PLAN_SYSTEM,
+        output_config={
+            "effort": "high",
+            "format": {"type": "json_schema", "schema": ROADMAP_SCHEMA},
+        },
+        messages=[{"role": "user", "content": user}],
+    )
+    if msg.stop_reason == "max_tokens":
+        raise RuntimeError("Roadmap was cut off (max_tokens). Try a narrower skill.")
+    text = next(b.text for b in msg.content if getattr(b, "type", "") == "text")
+    return json.loads(text)
+
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
+
+def check_link(url: str, timeout: float = 10.0) -> str:
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "roadmap-agent/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return f"OK {r.status}"
+    except urllib.error.HTTPError as e:
+        # Many sites block scripts (403/429) but work in a browser.
+        return f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001 - report any network failure as text
+        return f"failed ({type(e).__name__})"
+
+
+def verify(roadmap: dict, verified: dict[str, str], live_check: bool, log) -> dict:
+    stats = {"resources": 0, "unverified": 0, "dead": 0}
+    cache: dict[str, str] = {}
+    for phase in roadmap["phases"]:
+        for task in phase["tasks"]:
+            for res in task["resources"]:
+                stats["resources"] += 1
+                res["verified"] = normalize_url(res["url"]) in verified
+                if not res["verified"]:
+                    stats["unverified"] += 1
+                if live_check:
+                    if res["url"] not in cache:
+                        cache[res["url"]] = check_link(res["url"])
+                    res["link_check"] = cache[res["url"]]
+                    if not cache[res["url"]].startswith("OK"):
+                        stats["dead"] += 1
+    if live_check:
+        log(f"  checked {len(cache)} unique links live")
+    roadmap["_verification"] = stats
+    return roadmap
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def _all_tasks(roadmap):
+    n = 0
+    for p in roadmap["phases"]:
+        for t in p["tasks"]:
+            n += 1
+            yield n, p, t
+
+
+def render_markdown(roadmap: dict, meta: dict) -> str:
+    tasks = list(_all_tasks(roadmap))
+    total_hours = sum(t["minutes"] for _, _, t in tasks) / 60
+    weeks = total_hours / meta["hours"] if meta["hours"] else 0
+    v = roadmap["_verification"]
+    out = [f"# {roadmap['title']}", ""]
+    out += [
+        f"*Generated {meta['date']} by the Learning Roadmap Agent ({MODEL}).*", "",
+        f"**Starting point:** {roadmap['starting_level']}  ",
+        f"**Target:** {roadmap['target_outcome']}  ",
+        f"**Size:** {len(tasks)} tasks, about {total_hours:.0f} hours; "
+        f"about {weeks:.1f} weeks at {meta['hours']} h/week", "",
+        roadmap["summary"], "",
+        "## How to read this roadmap", "",
+        "- Each task is one focused hour. Tick the box when its deliverable is done.",
+        "- Links marked **UNVERIFIED** did not appear in the agent's web search results. "
+        "Check them yourself before relying on them.",
+        f"- Resource check: {v['resources']} links, {v['unverified']} unverified"
+        + (f", {v['dead']} failed the live link check" if "dead" in v and meta["live"] else "")
+        + ".",
+        "- Prices, course availability and versions change. Re-check paid items before buying.",
+        "",
+    ]
+    for title, key in [("Assumptions", "assumptions"), ("Prerequisites", "prerequisites"),
+                       ("Tools you'll need", "tools_needed")]:
+        if roadmap[key]:
+            out += [f"## {title}", ""] + [f"- {x}" for x in roadmap[key]] + [""]
+    out += ["## Roadmap", ""]
+    current = None
+    for n, phase, t in tasks:
+        if phase is not current:
+            current = phase
+            out += [f"### {phase['name']}", "", f"**Goal:** {phase['goal']}  ",
+                    f"**Milestone:** {phase['milestone']}", ""]
+        out += [f"#### Task {n}: {t['title']} ({t['minutes']} min)", "", "- [ ] Done", "",
+                f"**Objective:** {t['objective']}", ""]
+        out += [f"{i}. {s}" for i, s in enumerate(t["steps"], 1)] + [""]
+        out += [f"**Deliverable:** {t['deliverable']}", ""]
+        if t["resources"]:
+            out += ["**Resources:**", ""]
+            for r in t["resources"]:
+                flag = "" if r.get("verified") else " **UNVERIFIED**"
+                chk = f" (link check: {r['link_check']})" if "link_check" in r else ""
+                out.append(f"- [{r['title']}]({r['url']}) - {r['type']}, {r['cost']}{flag}{chk}")
+            out.append("")
+    for title, key in [("After this roadmap", "next_steps_after_roadmap"), ("Caveats", "caveats")]:
+        if roadmap[key]:
+            out += [f"## {title}", ""] + [f"- {x}" for x in roadmap[key]] + [""]
+    out += ["## Progress tracker", "", "| # | Task | Phase | Done |", "|---|---|---|---|"]
+    out += [f"| {n} | {t['title']} | {p['name']} | [ ] |" for n, p, t in tasks]
+    return "\n".join(out) + "\n"
+
+
+def render_pdf(roadmap: dict, meta: dict, path: Path) -> None:
+    from xml.sax.saxutils import escape
+
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import (KeepTogether, ListFlowable, Paragraph,
+                                    SimpleDocTemplate, Spacer, Table, TableStyle)
+
+    font, bold = "Helvetica", "Helvetica-Bold"
+    for cand in [os.environ.get("ROADMAP_FONT", ""),
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                 "/Library/Fonts/Arial Unicode.ttf",
+                 "C:/Windows/Fonts/arial.ttf"]:
+        if cand and Path(cand).exists():
+            pdfmetrics.registerFont(TTFont("Body", cand))
+            font = bold = "Body"
+            break
+
+    ss = getSampleStyleSheet()
+    st = {k: ParagraphStyle(k, parent=ss[p], fontName=f, **kw) for k, p, f, kw in [
+        ("h1", "Title", bold, {}),
+        ("h2", "Heading2", bold, {"textColor": colors.HexColor("#1f4e79")}),
+        ("h3", "Heading3", bold, {}),
+        ("body", "BodyText", font, {"fontSize": 9.5, "leading": 13}),
+        ("small", "BodyText", font, {"fontSize": 8, "leading": 10, "textColor": colors.grey}),
+    ]}
+    P = lambda txt, s="body": Paragraph(escape(str(txt)), st[s])  # noqa: E731
+
+    def bullets(items):
+        return ListFlowable([P(i) for i in items], bulletType="bullet", leftIndent=12)
+
+    tasks = list(_all_tasks(roadmap))
+    total_hours = sum(t["minutes"] for _, _, t in tasks) / 60
+    v = roadmap["_verification"]
+    story = [P(roadmap["title"], "h1"),
+             P(f"Generated {meta['date']} by the Learning Roadmap Agent ({MODEL})", "small"),
+             Spacer(1, 4 * mm),
+             P(f"Starting point: {roadmap['starting_level']}"),
+             P(f"Target: {roadmap['target_outcome']}"),
+             P(f"{len(tasks)} one-hour tasks, about {total_hours:.0f} hours "
+               f"(about {total_hours / max(meta['hours'], 1):.1f} weeks at {meta['hours']} h/week)"),
+             Spacer(1, 3 * mm), P(roadmap["summary"]), Spacer(1, 3 * mm),
+             P(f"Resource check: {v['resources']} links, {v['unverified']} not found in the "
+               "agent's search results (marked UNVERIFIED). Prices and availability change; "
+               "re-check before paying for anything.", "small")]
+    for title, key in [("Assumptions", "assumptions"), ("Prerequisites", "prerequisites"),
+                       ("Tools you'll need", "tools_needed")]:
+        if roadmap[key]:
+            story += [P(title, "h2"), bullets(roadmap[key])]
+
+    current = None
+    for n, phase, t in tasks:
+        if phase is not current:
+            current = phase
+            story += [P(phase["name"], "h2"), P(f"Goal: {phase['goal']}"),
+                      P(f"Milestone: {phase['milestone']}")]
+        block = [P(f"[  ]  Task {n}: {t['title']}  ({t['minutes']} min)", "h3"),
+                 P(f"Objective: {t['objective']}"),
+                 ListFlowable([P(s) for s in t["steps"]], bulletType="1", leftIndent=14),
+                 P(f"Deliverable: {t['deliverable']}")]
+        for r in t["resources"]:
+            flag = "" if r.get("verified") else "  [UNVERIFIED]"
+            chk = f"  (link check: {r['link_check']})" if "link_check" in r else ""
+            block.append(Paragraph(
+                f"&bull; <link href='{escape(r['url'], {chr(39): '&#39;'})}' color='blue'>"
+                f"{escape(r['title'])}</link> - {escape(r['type'])}, {escape(r['cost'])}"
+                f"{escape(flag + chk)}<br/><font size=7 color='grey'>{escape(r['url'])}</font>",
+                st["body"]))
+        story.append(KeepTogether(block))
+        story.append(Spacer(1, 2 * mm))
+
+    for title, key in [("After this roadmap", "next_steps_after_roadmap"), ("Caveats", "caveats")]:
+        if roadmap[key]:
+            story += [P(title, "h2"), bullets(roadmap[key])]
+
+    story.append(P("Progress tracker", "h2"))
+    rows = [["#", "Task", "Phase", "Done"]] + [
+        [str(n), P(t["title"]), P(p["name"]), "[  ]"] for n, p, t in tasks]
+    table = Table(rows, colWidths=[10 * mm, 95 * mm, 55 * mm, 15 * mm], repeatRows=1)
+    table.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (-1, -1), font),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#dde6f0")),
+        ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    story.append(table)
+
+    SimpleDocTemplate(str(path), pagesize=A4, title=roadmap["title"],
+                      leftMargin=16 * mm, rightMargin=16 * mm,
+                      topMargin=16 * mm, bottomMargin=16 * mm).build(story)
+
+
+def render_docx(roadmap: dict, meta: dict, path: Path) -> None:
+    from docx import Document
+    from docx.enum.text import WD_COLOR_INDEX
+    from docx.opc.constants import RELATIONSHIP_TYPE
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, RGBColor
+
+    def add_link(paragraph, url, text):
+        r_id = paragraph.part.relate_to(url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
+        link = OxmlElement("w:hyperlink")
+        link.set(qn("r:id"), r_id)
+        run = OxmlElement("w:r")
+        props = OxmlElement("w:rPr")
+        color = OxmlElement("w:color")
+        color.set(qn("w:val"), "0563C1")
+        underline = OxmlElement("w:u")
+        underline.set(qn("w:val"), "single")
+        props.extend([color, underline])
+        run.append(props)
+        t = OxmlElement("w:t")
+        t.text = text
+        run.append(t)
+        link.append(run)
+        paragraph._p.append(link)
+
+    def bullets(items, style="List Bullet"):
+        for i in items:
+            doc.add_paragraph(str(i), style=style)
+
+    tasks = list(_all_tasks(roadmap))
+    total_hours = sum(t["minutes"] for _, _, t in tasks) / 60
+    v = roadmap["_verification"]
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(10.5)
+    doc.add_heading(roadmap["title"], level=0)
+    note = doc.add_paragraph(f"Generated {meta['date']} by the Learning Roadmap Agent ({MODEL})")
+    note.runs[0].font.color.rgb = RGBColor(0x80, 0x80, 0x80)
+    for label, val in [("Starting point", roadmap["starting_level"]),
+                       ("Target", roadmap["target_outcome"]),
+                       ("Size", f"{len(tasks)} one-hour tasks, about {total_hours:.0f} hours "
+                                f"(about {total_hours / max(meta['hours'], 1):.1f} weeks at "
+                                f"{meta['hours']} h/week)")]:
+        para = doc.add_paragraph()
+        para.add_run(f"{label}: ").bold = True
+        para.add_run(str(val))
+    doc.add_paragraph(roadmap["summary"])
+    doc.add_paragraph(
+        f"Resource check: {v['resources']} links, {v['unverified']} not found in the agent's "
+        "search results (marked UNVERIFIED). Prices and availability change; re-check before "
+        "paying for anything.").runs[0].italic = True
+    for title, key in [("Assumptions", "assumptions"), ("Prerequisites", "prerequisites"),
+                       ("Tools you'll need", "tools_needed")]:
+        if roadmap[key]:
+            doc.add_heading(title, level=1)
+            bullets(roadmap[key])
+
+    current = None
+    for n, phase, t in tasks:
+        if phase is not current:
+            current = phase
+            doc.add_heading(phase["name"], level=1)
+            for label, val in [("Goal", phase["goal"]), ("Milestone", phase["milestone"])]:
+                para = doc.add_paragraph()
+                para.add_run(f"{label}: ").bold = True
+                para.add_run(val)
+        doc.add_heading(f"\u2610  Task {n}: {t['title']} ({t['minutes']} min)", level=2)
+        para = doc.add_paragraph()
+        para.add_run("Objective: ").bold = True
+        para.add_run(t["objective"])
+        bullets(t["steps"], "List Number")
+        para = doc.add_paragraph()
+        para.add_run("Deliverable: ").bold = True
+        para.add_run(t["deliverable"])
+        if t["resources"]:
+            doc.add_paragraph().add_run("Resources:").bold = True
+            for r in t["resources"]:
+                para = doc.add_paragraph(style="List Bullet")
+                add_link(para, r["url"], r["title"])
+                para.add_run(f" - {r['type']}, {r['cost']}")
+                if not r.get("verified"):
+                    flag = para.add_run("  UNVERIFIED")
+                    flag.bold = True
+                    flag.font.highlight_color = WD_COLOR_INDEX.YELLOW
+                if "link_check" in r:
+                    para.add_run(f"  (link check: {r['link_check']})")
+
+    for title, key in [("After this roadmap", "next_steps_after_roadmap"), ("Caveats", "caveats")]:
+        if roadmap[key]:
+            doc.add_heading(title, level=1)
+            bullets(roadmap[key])
+
+    doc.add_heading("Progress tracker", level=1)
+    table = doc.add_table(rows=1, cols=4)
+    table.style = "Light Grid Accent 1"
+    for cell, text in zip(table.rows[0].cells, ["#", "Task", "Phase", "Done"]):
+        cell.text = text
+    for n, p, t in tasks:
+        row = table.add_row().cells
+        row[0].text, row[1].text, row[2].text, row[3].text = str(n), t["title"], p["name"], "\u2610"
+    doc.save(str(path))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def slugify(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:60] or "roadmap"
+
+
+def save_outputs(roadmap: dict, meta: dict, out_dir: Path, skill: str, formats: set[str]) -> list[Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base = out_dir / f"{slugify(skill)}-roadmap"
+    written = []
+    if "json" in formats:
+        p = base.with_suffix(".json")
+        p.write_text(json.dumps(roadmap, indent=2, ensure_ascii=False), encoding="utf-8")
+        written.append(p)
+    if "md" in formats:
+        p = base.with_suffix(".md")
+        p.write_text(render_markdown(roadmap, meta), encoding="utf-8")
+        written.append(p)
+    if "pdf" in formats:
+        p = base.with_suffix(".pdf")
+        render_pdf(roadmap, meta, p)
+        written.append(p)
+    if "docx" in formats:
+        p = base.with_suffix(".docx")
+        render_docx(roadmap, meta, p)
+        written.append(p)
+    return written
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Build a 1-hour-task learning roadmap for any skill.")
+    ap.add_argument("skill", help='What to learn or upgrade, e.g. "Kubernetes" or "public speaking"')
+    ap.add_argument("--level", default="", help="Your current level / background")
+    ap.add_argument("--goal", default="", help="What you want to be able to do at the end")
+    ap.add_argument("--hours-per-week", type=float, default=5, help="Time you can spend per week")
+    ap.add_argument("--out", default="roadmaps", help="Output folder (default: ./roadmaps)")
+    ap.add_argument("--formats", default="md,pdf,docx,json", help="Any of md,pdf,docx,json")
+    ap.add_argument("--check-links", action="store_true", help="Also test every link live")
+    ap.add_argument("--from-json", help="Re-render an existing roadmap JSON without calling Claude")
+    args = ap.parse_args(argv)
+    log = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    formats = {f.strip() for f in args.formats.split(",") if f.strip()}
+    meta = {"date": dt.date.today().isoformat(), "hours": args.hours_per_week,
+            "live": args.check_links}
+
+    if args.from_json:
+        roadmap = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+    else:
+        if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+            log("Note: ANTHROPIC_API_KEY is not set; trying other saved credentials (ant auth login).")
+        client = _client()
+        log(f"1/3 Researching resources for: {args.skill}")
+        notes, verified = research(client, args.skill, args.level, args.goal, log)
+        if not verified:
+            log("  Warning: web search returned no sources; links will all be UNVERIFIED.")
+        log("2/3 Building the 1-hour-task roadmap")
+        roadmap = plan(client, args.skill, args.level, args.goal, args.hours_per_week, notes, verified)
+        log("3/3 Verifying links")
+        roadmap = verify(roadmap, verified, args.check_links, log)
+        roadmap["_sources_found"] = sorted(verified.values())
+
+    for p in save_outputs(roadmap, meta, Path(args.out), args.skill, formats):
+        print(p)
+    v = roadmap.get("_verification", {})
+    if v.get("unverified"):
+        log(f"Heads up: {v['unverified']} resource link(s) are marked UNVERIFIED in the file.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
