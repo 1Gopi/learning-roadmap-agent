@@ -60,3 +60,38 @@ billed per search on top of tokens). Expect a run to take a few minutes.
   open fine in a browser.
 - The PDF uses DejaVu Sans / Arial if found, otherwise Helvetica (which can't
   show non-Latin scripts). Set `ROADMAP_FONT=/path/to/font.ttf` to override.
+
+## Shareable web app (Streamlit)
+
+`streamlit_app.py` puts the same agent behind a simple web page: a form, a
+progress view, the roadmap on screen, and download buttons for PDF, Word,
+Markdown and JSON. It uses the same web search and link checks as the CLI.
+
+**Run it on your computer first**
+
+```bash
+pip install -r requirements.txt
+mkdir -p .streamlit
+cat > .streamlit/secrets.toml <<'TOML'
+ANTHROPIC_API_KEY = "sk-ant-..."
+APP_PASSWORD = "choose-a-password"
+TOML
+streamlit run streamlit_app.py
+```
+
+`.streamlit/secrets.toml` is in `.gitignore`, so it is never committed.
+
+**Host it so others can use it (Streamlit Community Cloud, free tier)**
+
+These steps are from memory of Streamlit's flow; check the current
+Streamlit Community Cloud docs if a screen looks different.
+
+1. Sign in at https://share.streamlit.io with your GitHub account.
+2. Create a new app: pick this repository, branch `main`, file `streamlit_app.py`.
+3. In the app's advanced settings / Secrets, paste the same two lines as in
+   `secrets.toml` above.
+4. Deploy, then share the app link **and the password** with people you trust.
+
+**Important:** every roadmap anyone builds is billed to your API key. Keep the
+password set, share it only with people you trust, and consider a monthly spend
+limit in the Anthropic Console.
