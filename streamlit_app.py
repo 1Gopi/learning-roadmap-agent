@@ -3,10 +3,12 @@
 Run locally:   streamlit run streamlit_app.py
 Secrets (in .streamlit/secrets.toml locally, or the host's Secrets settings):
     GEMINI_API_KEY = "..."          # free option (Google AI Studio key)
+    OPENROUTER_API_KEY = "sk-or-..."  # free open models (optional)
     ANTHROPIC_API_KEY = "sk-ant-..."  # paid option, optional
     APP_PASSWORD = "something-you-share-with-friends"   # strongly recommended
-    GEMINI_MODEL = "gemini-2.5-flash"                    # optional override
-At least one of the two API keys is needed. The app only offers the engines
+    GEMINI_MODEL = "gemini-3.8-flash"                    # optional: model that writes the plan
+    GEMINI_SEARCH_MODEL = "gemini-2.5-flash"             # optional: model that does Google Search
+At least one of the API keys is needed. The app only offers the engines
 whose key is set.
 """
 
@@ -85,8 +87,21 @@ if password and not st.session_state.get("authed"):
 
 # --- Engines ------------------------------------------------------------------
 keys = {"gemini": secret("GEMINI_API_KEY") or secret("GOOGLE_API_KEY"),
+        "openrouter": secret("OPENROUTER_API_KEY"),
         "claude": secret("ANTHROPIC_API_KEY")}
-available = [k for k in ("gemini", "claude") if keys[k]]
+available = [k for k in ("gemini", "openrouter", "claude") if keys[k]]
+
+
+def pick(label: str, options: dict, configured: str, default: str, **kw) -> str:
+    """Selectbox over known models, plus the owner's configured model if it isn't listed."""
+    models = list(options)
+    chosen = configured or default
+    if chosen not in models:
+        models.insert(0, chosen)
+    value = st.selectbox(label, models, index=models.index(chosen), **kw)
+    st.caption(options.get(value, "Set by the app owner"))
+    return value
+
 
 with st.sidebar:
     st.subheader("Settings")
@@ -99,10 +114,27 @@ with st.sidebar:
         )
     else:
         engine = None
-        st.error("No API key is configured. The app owner needs to add GEMINI_API_KEY "
-                 "(free) and/or ANTHROPIC_API_KEY (paid) to the app's secrets.")
-    if engine == "gemini" and "claude" in available:
-        st.caption("Tip: the free engine is the weaker of the two for finding sources. "
+        st.error("No API key is configured. The app owner needs to add GEMINI_API_KEY (free), "
+                 "OPENROUTER_API_KEY (free) and/or ANTHROPIC_API_KEY (paid) to the app's secrets.")
+    gemini_model = gemini_search_model = openrouter_model = None
+    if engine == "gemini":
+        gemini_model = pick("Model that writes the plan", ra.GEMINI_MODELS,
+                            secret("GEMINI_MODEL"), ra.GEMINI_DEFAULT_MODEL)
+    if engine == "openrouter":
+        openrouter_model = pick("Model that writes the plan", ra.OPENROUTER_MODELS,
+                                secret("OPENROUTER_MODEL"), ra.OPENROUTER_DEFAULT_MODEL)
+    if engine == "gemini" or (engine == "openrouter" and keys["gemini"]):
+        gemini_search_model = pick(
+            "Model that searches Google", ra.GEMINI_SEARCH_MODELS,
+            secret("GEMINI_SEARCH_MODEL"), ra.GEMINI_DEFAULT_SEARCH_MODEL,
+            help="On Google's free tier, only Gemini 2.5 models include free Google Search. "
+                 "Newer models are used for writing the plan instead.",
+        )
+    elif engine == "openrouter":
+        st.warning("No Gemini key is set, so this engine can't search the web. "
+                   "Every link in the roadmap will be marked UNVERIFIED.")
+    if engine != "claude" and "claude" in available:
+        st.caption("Tip: the free engines are weaker than Claude at finding sources. "
                    "Use Claude when link quality matters most.")
     default_hours = st.number_input("Hours per week (if you don't say)", 1.0, 60.0, 5.0, 1.0)
     check_links = st.toggle("Also test every link live (slower)")
@@ -191,7 +223,16 @@ if prompt and engine:
     with st.chat_message("assistant", avatar="🗺️"):
         status = st.status("Reading your request...", expanded=True)
         try:
-            provider = ra.PROVIDERS[engine](api_key=keys[engine])
+            if engine == "gemini":
+                provider = ra.PROVIDERS["gemini"](api_key=keys[engine], model=gemini_model,
+                                                 search_model=gemini_search_model)
+            elif engine == "openrouter":
+                search = (ra.PROVIDERS["gemini"](api_key=keys["gemini"], search_model=gemini_search_model)
+                          if keys["gemini"] else None)
+                provider = ra.PROVIDERS["openrouter"](api_key=keys[engine], model=openrouter_model,
+                                                     search_provider=search)
+            else:
+                provider = ra.PROVIDERS[engine](api_key=keys[engine])
             req = ra.interpret_request(provider, "\n".join(pending))
             if req["needs_clarification"] and len(pending) < 3:
                 status.update(label="I need one more detail", state="complete", expanded=False)
@@ -206,7 +247,7 @@ if prompt and engine:
                 roadmap, extras = ra.build_roadmap(provider, req["skill"], req["current_level"],
                                                    req["goal"], hours, check_links, status.write)
                 meta = {"date": dt.date.today().isoformat(), "hours": hours,
-                        "live": check_links, "model": provider.model}
+                        "live": check_links, "model": provider.description}
                 with tempfile.TemporaryDirectory() as tmp:
                     paths = ra.save_outputs(roadmap, meta, Path(tmp), req["skill"],
                                             {"md", "pdf", "docx", "json"})
@@ -215,7 +256,7 @@ if prompt and engine:
                 messages.append({
                     "role": "assistant", "kind": "roadmap", "title": roadmap["title"],
                     "request": req, "hours": hours, "files": files,
-                    "engine_label": f"{provider.label} ({provider.model})",
+                    "engine_label": f"{provider.label} ({provider.description})",
                     "markdown": ra.render_markdown(roadmap, meta),
                     "stats": roadmap["_verification"], "tasks": len(tasks),
                     "total_hours": sum(t["minutes"] for _, _, t in tasks) / 60,
