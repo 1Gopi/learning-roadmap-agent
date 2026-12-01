@@ -1,9 +1,13 @@
-"""Shareable web page for the Learning Roadmap Agent (Streamlit).
+"""Chat-style web app for the Learning Roadmap Agent (Streamlit).
 
 Run locally:   streamlit run streamlit_app.py
-Secrets (in .streamlit/secrets.toml locally, or the host's secrets settings):
-    ANTHROPIC_API_KEY = "sk-ant-..."
-    APP_PASSWORD = "something-you-share-with-friends"   # optional but recommended
+Secrets (in .streamlit/secrets.toml locally, or the host's Secrets settings):
+    GEMINI_API_KEY = "..."          # free option (Google AI Studio key)
+    ANTHROPIC_API_KEY = "sk-ant-..."  # paid option, optional
+    APP_PASSWORD = "something-you-share-with-friends"   # strongly recommended
+    GEMINI_MODEL = "gemini-2.5-flash"                    # optional override
+At least one of the two API keys is needed. The app only offers the engines
+whose key is set.
 """
 
 from __future__ import annotations
@@ -20,6 +24,27 @@ import roadmap_agent as ra
 
 st.set_page_config(page_title="Learning Roadmap Agent", page_icon="🗺️", layout="centered")
 
+st.markdown(
+    """
+<style>
+.hero {
+  padding: 1.6rem 1.6rem 1.3rem; border-radius: 18px; margin-bottom: 1.2rem;
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 55%, #db2777 100%);
+  color: #ffffff;
+}
+.hero h1 { color: #ffffff; font-size: 2rem; margin: 0 0 .35rem; padding: 0; }
+.hero p { color: rgba(255,255,255,.9); margin: 0; font-size: 1.02rem; line-height: 1.5; }
+.hero .chips { margin-top: .9rem; display: flex; flex-wrap: wrap; gap: .4rem; }
+.hero .chip {
+  background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.28);
+  border-radius: 999px; padding: .15rem .65rem; font-size: .82rem; color: #fff;
+}
+.understood { font-size: .92rem; opacity: .85; }
+</style>
+""",
+    unsafe_allow_html=True,
+)
+
 
 def secret(name: str) -> str:
     try:
@@ -28,81 +53,179 @@ def secret(name: str) -> str:
         return os.environ.get(name, "")
 
 
+def hero() -> None:
+    st.markdown(
+        """
+<div class="hero">
+  <h1>🗺️ Learning Roadmap Agent</h1>
+  <p>Tell me what you want to learn, where you are now and how much time you have.
+  I search the web for real resources and build a step-by-step plan of one-hour tasks.</p>
+  <div class="chips"><span class="chip">⏱ 1-hour tasks</span><span class="chip">🔎 searched links, checked</span>
+  <span class="chip">⬇ PDF · Word · Markdown · JSON</span></div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+
 # --- Access gate ------------------------------------------------------------
 password = secret("APP_PASSWORD")
 if password and not st.session_state.get("authed"):
-    st.title("Learning Roadmap Agent")
-    entered = st.text_input("Password", type="password")
-    if entered:
-        if hmac.compare_digest(entered, password):
+    hero()
+    with st.form("login"):
+        entered = st.text_input("This app is private. Enter the password to continue.", type="password")
+        ok = st.form_submit_button("Unlock", type="primary")
+    if ok:
+        if hmac.compare_digest(entered.encode(), password.encode()):
             st.session_state["authed"] = True
             st.rerun()
         else:
             st.error("Wrong password.")
     st.stop()
 
-api_key = secret("ANTHROPIC_API_KEY")
-if api_key:
-    os.environ["ANTHROPIC_API_KEY"] = api_key
+# --- Engines ------------------------------------------------------------------
+keys = {"gemini": secret("GEMINI_API_KEY") or secret("GOOGLE_API_KEY"),
+        "claude": secret("ANTHROPIC_API_KEY")}
+available = [k for k in ("gemini", "claude") if keys[k]]
 
-# --- Form -------------------------------------------------------------------
-st.title("Learning Roadmap Agent")
-st.write(
-    "Tell it what you want to learn. It searches the web for real resources, then builds "
-    "a step-by-step roadmap where every task fits in about one hour. You can download it as "
-    "PDF, Word, Markdown or JSON."
-)
+with st.sidebar:
+    st.subheader("Settings")
+    if available:
+        engine = st.radio(
+            "Engine",
+            available,
+            format_func=lambda k: ra.PROVIDERS[k].label,
+            captions=[ra.PROVIDERS[k].search_note for k in available],
+        )
+    else:
+        engine = None
+        st.error("No API key is configured. The app owner needs to add GEMINI_API_KEY "
+                 "(free) and/or ANTHROPIC_API_KEY (paid) to the app's secrets.")
+    if engine == "gemini" and "claude" in available:
+        st.caption("Tip: the free engine is the weaker of the two for finding sources. "
+                   "Use Claude when link quality matters most.")
+    default_hours = st.number_input("Hours per week (if you don't say)", 1.0, 60.0, 5.0, 1.0)
+    check_links = st.toggle("Also test every link live (slower)")
+    st.divider()
+    if st.button("Start a new roadmap", width="stretch"):
+        for k in ("messages", "pending"):
+            st.session_state.pop(k, None)
+        st.rerun()
+    st.caption("Links marked UNVERIFIED did not come from the engine's own search results. "
+               "Prices and course availability change, so check before paying for anything.")
 
-with st.form("roadmap"):
-    skill = st.text_input("What do you want to learn or upgrade?", placeholder="e.g. Python for data analysis")
-    level = st.text_area("Where are you now?", placeholder="e.g. I use Excel daily, no programming", height=80)
-    goal = st.text_area("What do you want to be able to do?", placeholder="e.g. Analyse monthly sales data with pandas", height=80)
-    hours = st.number_input("Hours per week you can spend", min_value=1.0, max_value=60.0, value=5.0, step=1.0)
-    check_links = st.checkbox("Also test every link live (slower)")
-    go = st.form_submit_button("Build my roadmap", type="primary")
+messages: list[dict] = st.session_state.setdefault("messages", [])
+pending: list[str] = st.session_state.setdefault("pending", [])
 
-if go:
-    if not skill.strip():
-        st.warning("Please enter a skill.")
-        st.stop()
-    if not api_key:
-        st.error("This app has no ANTHROPIC_API_KEY configured. The owner needs to add it to the app's secrets.")
-        st.stop()
-    with st.status("Building your roadmap. This usually takes a few minutes...", expanded=True) as status:
-        try:
-            client = ra._client()
-            st.write("1/3 Searching the web for resources")
-            notes, verified = ra.research(client, skill, level, goal, st.write)
-            st.write("2/3 Building the 1-hour tasks")
-            roadmap = ra.plan(client, skill, level, goal, hours, notes, verified)
-            st.write("3/3 Checking links")
-            roadmap = ra.verify(roadmap, verified, check_links, st.write)
-            roadmap["_sources_found"] = sorted(verified.values())
-            meta = {"date": dt.date.today().isoformat(), "hours": hours, "live": check_links}
-            with tempfile.TemporaryDirectory() as tmp:
-                paths = ra.save_outputs(roadmap, meta, Path(tmp), skill, {"md", "pdf", "docx", "json"})
-                st.session_state["files"] = {p.suffix: (p.name, p.read_bytes()) for p in paths}
-            st.session_state["markdown"] = ra.render_markdown(roadmap, meta)
-            st.session_state["stats"] = roadmap["_verification"]
-            status.update(label="Roadmap ready", state="complete")
-        except Exception as e:  # show any failure to the user instead of a stack trace
-            status.update(label="Something went wrong", state="error")
-            st.error(f"{type(e).__name__}: {e}")
-            st.stop()
+MIMES = {".pdf": "application/pdf",
+         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+         ".md": "text/markdown", ".json": "application/json"}
 
-if "files" in st.session_state:
-    files = st.session_state["files"]
-    stats = st.session_state["stats"]
+
+def show_roadmap(msg: dict, idx: int) -> None:
+    req, stats = msg["request"], msg["stats"]
+    st.markdown(f"**{msg['title']}**")
+    st.markdown(
+        f"<div class='understood'>What I understood: <b>{req['skill']}</b>"
+        + (f" · starting from: {req['current_level']}" if req["current_level"] else " · starting level not stated")
+        + (f" · goal: {req['goal']}" if req["goal"] else "")
+        + f" · {msg['hours']:g} h/week · engine: {msg['engine_label']}</div>",
+        unsafe_allow_html=True,
+    )
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Tasks", msg["tasks"], border=True)
+    c2.metric("Hours", f"{msg['total_hours']:.0f}", border=True)
+    c3.metric("Weeks", f"{msg['total_hours'] / max(msg['hours'], 1):.1f}", border=True)
     if stats.get("unverified"):
         st.warning(f"{stats['unverified']} of {stats['resources']} links did not appear in the web "
                    "search results and are marked UNVERIFIED. Check them before relying on them.")
+    elif stats.get("resources"):
+        st.success(f"All {stats['resources']} links came from the engine's own search results.")
     cols = st.columns(4)
-    mimes = {".pdf": "application/pdf",
-             ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-             ".md": "text/markdown", ".json": "application/json"}
-    for col, (suffix, label) in zip(cols, [(".pdf", "PDF"), (".docx", "Word"), (".md", "Markdown"), (".json", "JSON")]):
-        if suffix in files:
-            name, data = files[suffix]
-            col.download_button(label, data, file_name=name, mime=mimes[suffix], use_container_width=True)
-    st.divider()
-    st.markdown(st.session_state["markdown"])
+    for col, (suffix, label) in zip(cols, [(".pdf", "PDF"), (".docx", "Word"),
+                                           (".md", "Markdown"), (".json", "JSON")]):
+        if suffix in msg["files"]:
+            name, data = msg["files"][suffix]
+            col.download_button(label, data, file_name=name, mime=MIMES[suffix],
+                                key=f"dl{idx}{suffix}", icon=":material/download:", width="stretch")
+    with st.expander("Read the full roadmap here"):
+        st.markdown(msg["markdown"])
+    if msg.get("search_suggestions_html"):
+        st.caption("Google Search suggestions used for this roadmap:")
+        st.html(msg["search_suggestions_html"])
+
+
+def render(msg: dict, idx: int) -> None:
+    with st.chat_message(msg["role"], avatar="🧑" if msg["role"] == "user" else "🗺️"):
+        if msg.get("kind") == "roadmap":
+            show_roadmap(msg, idx)
+        elif msg.get("kind") == "error":
+            st.error(msg["content"])
+        else:
+            st.markdown(msg["content"])
+
+
+hero()
+for i, m in enumerate(messages):
+    render(m, i)
+
+EXAMPLES = [
+    "I use Excel every day and want to analyse sales data with Python. About 6 hours a week.",
+    "Complete beginner. I want to become a junior web developer and build my own portfolio site.",
+    "I'm a nurse and want to speak conversational Spanish with patients, 30 minutes a day.",
+]
+queued = None
+if not messages:
+    st.markdown("**Try one of these, or write your own below:**")
+    for i, ex in enumerate(EXAMPLES):
+        if st.button(ex, key=f"ex{i}", width="stretch"):
+            queued = ex
+
+prompt = st.chat_input("Describe what you want to learn, your level, your goal and your time...",
+                       disabled=engine is None) or queued
+
+if prompt and engine:
+    messages.append({"role": "user", "content": prompt})
+    pending.append(prompt)
+    render(messages[-1], len(messages) - 1)
+    with st.chat_message("assistant", avatar="🗺️"):
+        status = st.status("Reading your request...", expanded=True)
+        try:
+            provider = ra.PROVIDERS[engine](api_key=keys[engine])
+            req = ra.interpret_request(provider, "\n".join(pending))
+            if req["needs_clarification"] and len(pending) < 3:
+                status.update(label="I need one more detail", state="complete", expanded=False)
+                messages.append({"role": "assistant", "content": req["question"]
+                                 or "What skill would you like to learn?"})
+            else:
+                if not req["skill"]:
+                    raise RuntimeError("I still couldn't tell which skill you want to learn. "
+                                       "Try something like: \"I want to learn Python\".")
+                hours = req["hours_per_week"] or default_hours
+                status.update(label=f"Building your roadmap for {req['skill']}. This takes a few minutes...")
+                roadmap, extras = ra.build_roadmap(provider, req["skill"], req["current_level"],
+                                                   req["goal"], hours, check_links, status.write)
+                meta = {"date": dt.date.today().isoformat(), "hours": hours,
+                        "live": check_links, "model": provider.model}
+                with tempfile.TemporaryDirectory() as tmp:
+                    paths = ra.save_outputs(roadmap, meta, Path(tmp), req["skill"],
+                                            {"md", "pdf", "docx", "json"})
+                    files = {p.suffix: (p.name, p.read_bytes()) for p in paths}
+                tasks = list(ra._all_tasks(roadmap))
+                messages.append({
+                    "role": "assistant", "kind": "roadmap", "title": roadmap["title"],
+                    "request": req, "hours": hours, "files": files,
+                    "engine_label": f"{provider.label} ({provider.model})",
+                    "markdown": ra.render_markdown(roadmap, meta),
+                    "stats": roadmap["_verification"], "tasks": len(tasks),
+                    "total_hours": sum(t["minutes"] for _, _, t in tasks) / 60,
+                    "search_suggestions_html": extras.get("search_suggestions_html", ""),
+                })
+                pending.clear()
+                status.update(label="Roadmap ready", state="complete", expanded=False)
+        except Exception as e:  # show any failure in the chat instead of a stack trace
+            status.update(label="Something went wrong", state="error")
+            messages.append({"role": "assistant", "kind": "error",
+                             "content": f"{type(e).__name__}: {e}"})
+            pending.clear()
+    st.rerun()
