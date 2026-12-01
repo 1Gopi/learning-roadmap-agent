@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """Learning Roadmap Agent.
 
-Give it a skill (plus your current level and goal). It researches real,
-current resources on the web with Claude's web search tool, then builds a
-step-by-step roadmap where every task fits in about one hour. The roadmap is
-saved as Markdown, PDF, Word (.docx) and JSON.
+Give it a skill (plus your current level and goal), or describe what you want
+in your own words. It researches real, current resources on the web, then
+builds a step-by-step roadmap where every task fits in about one hour. The
+roadmap is saved as Markdown, PDF, Word (.docx) and JSON.
+
+Two engines:
+  * gemini (free tier): Google Gemini with Grounding with Google Search.
+  * claude (paid): Claude with its web search and web fetch tools.
 
 Accuracy rules built in:
-  * Resource links may only come from pages Claude actually found during the
+  * Resource links may only come from pages the model actually found during the
     web search step. The script checks every link against that list and marks
     anything else as UNVERIFIED instead of silently keeping it.
   * Optional --check-links does a live HTTP check of every link from your
     machine and records the result.
 
 Usage:
-  export ANTHROPIC_API_KEY=...        # set locally, never paste it in chat
-  python roadmap_agent.py "Python for data analysis" \
+  export GEMINI_API_KEY=...           # set locally, never paste it in chat
+  python roadmap_agent.py --ask "I use Excel daily and want to analyse sales data with Python, 6h a week"
+
+  export ANTHROPIC_API_KEY=...
+  python roadmap_agent.py --provider claude "Python for data analysis" \
       --level "I know basic Excel, no programming" \
       --goal "Analyse sales data with pandas at work" \
       --hours-per-week 6
@@ -146,15 +153,126 @@ ROADMAP_SCHEMA = {
 
 
 # ---------------------------------------------------------------------------
-# Claude calls
+# Free-text intake
 # ---------------------------------------------------------------------------
 
-def _client():
+INTAKE_SYSTEM = """You read a learner's free-text request for a learning roadmap
+and pull out the details. Use only what the learner actually wrote; do not
+invent a background or goal for them.
+
+- skill: the skill or topic to learn, short (e.g. "Python for data analysis").
+  Empty string if they did not name one.
+- current_level: what they already know, in their words. Empty if not stated.
+- goal: what they want to be able to do at the end. Empty if not stated.
+- hours_per_week: a number if they gave one (convert "an hour a day" to 7),
+  otherwise 0.
+- needs_clarification: true ONLY if you cannot tell what skill they want to
+  learn. Missing level, goal or hours is fine: the roadmap will state its
+  assumptions instead.
+- question: if needs_clarification is true, one short friendly question that
+  would let you continue; otherwise an empty string."""
+
+INTAKE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "skill": {"type": "string"},
+        "current_level": {"type": "string"},
+        "goal": {"type": "string"},
+        "hours_per_week": {"type": "number"},
+        "needs_clarification": {"type": "boolean"},
+        "question": {"type": "string"},
+    },
+    "required": ["skill", "current_level", "goal", "hours_per_week",
+                 "needs_clarification", "question"],
+    "additionalProperties": False,
+}
+
+
+def _strip_additional_properties(schema):
+    """Copy of a JSON schema without "additionalProperties".
+
+    Used for Gemini, because I could not confirm in Google's docs that its
+    response_json_schema accepts that keyword. The result is checked by
+    _check_roadmap() instead.
+    """
+    if isinstance(schema, dict):
+        return {k: _strip_additional_properties(v) for k, v in schema.items()
+                if k != "additionalProperties"}
+    if isinstance(schema, list):
+        return [_strip_additional_properties(v) for v in schema]
+    return schema
+
+
+def _check_roadmap(roadmap: dict) -> dict:
+    """Make sure the fields the renderers need exist, so a slightly-off reply
+    from a model gives a clear error (or an empty list) instead of a crash."""
+    if not isinstance(roadmap, dict) or not isinstance(roadmap.get("phases"), list):
+        raise RuntimeError("The model returned a roadmap in an unexpected shape. Please try again.")
+    for key in ["title", "summary", "starting_level", "target_outcome"]:
+        roadmap.setdefault(key, "")
+    for key in ["assumptions", "prerequisites", "tools_needed",
+                "next_steps_after_roadmap", "caveats"]:
+        roadmap.setdefault(key, [])
+    for phase in roadmap["phases"]:
+        for key in ["name", "goal", "milestone"]:
+            phase.setdefault(key, "")
+        phase.setdefault("tasks", [])
+        for task in phase["tasks"]:
+            for key in ["title", "objective", "deliverable"]:
+                task.setdefault(key, "")
+            task.setdefault("steps", [])
+            task.setdefault("resources", [])
+            try:
+                task["minutes"] = int(task.get("minutes") or 60)
+            except (TypeError, ValueError):
+                task["minutes"] = 60
+            for res in task["resources"]:
+                for key in ["title", "url", "type", "cost"]:
+                    res.setdefault(key, "")
+    return roadmap
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+def normalize_url(url: str) -> str:
+    url = url.strip().rstrip(").,;")
+    url = re.sub(r"#.*$", "", url)
+    url = re.sub(r"^http://", "https://", url)
+    url = re.sub(r"^https://www\.", "https://", url)
+    return url.rstrip("/").lower()
+
+
+def research_prompt(skill: str, level: str, goal: str) -> str:
+    return (
+        f"Skill to learn: {skill}\n"
+        f"Learner's current level: {level or 'not stated - assume beginner and say so'}\n"
+        f"Learner's goal: {goal or 'not stated - assume solid practical competence and say so'}\n\n"
+        "Research the best resources and the sub-skills needed."
+    )
+
+
+def plan_prompt(skill, level, goal, hours, notes, verified) -> str:
+    url_list = "\n".join(f"- {v}" for v in verified.values()) or "(none found)"
+    return (
+        f"Skill: {skill}\nCurrent level: {level or 'not stated'}\n"
+        f"Goal: {goal or 'not stated'}\nTime available: {hours} hours per week\n\n"
+        f"RESEARCH NOTES:\n{notes}\n\n"
+        f"VERIFIED URL LIST (the only URLs you may use):\n{url_list}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Provider: Claude (paid)
+# ---------------------------------------------------------------------------
+
+def _client(api_key: str | None = None):
     try:
         import anthropic
     except ImportError:
         sys.exit("Missing dependency: run  pip install -r requirements.txt")
-    return anthropic.Anthropic()
+    return anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
 
 
 def _stream(client, **params):
@@ -170,14 +288,6 @@ def _stream(client, **params):
         details = getattr(msg, "stop_details", None)
         raise RuntimeError(f"Claude declined this request ({details}).")
     return msg
-
-
-def normalize_url(url: str) -> str:
-    url = url.strip().rstrip(").,;")
-    url = re.sub(r"#.*$", "", url)
-    url = re.sub(r"^http://", "https://", url)
-    url = re.sub(r"^https://www\.", "https://", url)
-    return url.rstrip("/").lower()
 
 
 def collect_urls(content) -> dict[str, str]:
@@ -212,60 +322,214 @@ def collect_urls(content) -> dict[str, str]:
     return found
 
 
-def research(client, skill: str, level: str, goal: str, log) -> tuple[str, dict[str, str]]:
-    user = (
-        f"Skill to learn: {skill}\n"
-        f"Learner's current level: {level or 'not stated - assume beginner and say so'}\n"
-        f"Learner's goal: {goal or 'not stated - assume solid practical competence and say so'}\n\n"
-        "Research the best resources and the sub-skills needed."
-    )
-    messages = [{"role": "user", "content": user}]
-    tools = [
-        {"type": "web_search_20260209", "name": "web_search", "max_uses": 12},
-        {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 6},
-    ]
-    verified: dict[str, str] = {}
-    notes = ""
-    for _ in range(6):  # resume paused server-tool turns a few times at most
+class ClaudeProvider:
+    key = "claude"
+    label = "Paid: Claude"
+    env_key = "ANTHROPIC_API_KEY"
+    model = MODEL
+    search_note = ("Claude runs up to 12 web searches and 6 page fetches. Every link is checked "
+                   "against the pages it really found.")
+
+    def __init__(self, api_key: str | None = None):
+        self.client = _client(api_key)
+
+    def json_call(self, system: str, user: str, schema: dict, effort: str = "high") -> dict:
         msg = _stream(
-            client,
-            max_tokens=32000,
-            system=RESEARCH_SYSTEM,
-            tools=tools,
-            output_config={"effort": "high"},
-            messages=messages,
+            self.client,
+            max_tokens=64000,
+            system=system,
+            output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+            messages=[{"role": "user", "content": user}],
         )
-        verified.update(collect_urls(msg.content))
-        notes += "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
-        log(f"  research turn done ({msg.stop_reason}); {len(verified)} source URLs so far")
-        if msg.stop_reason != "pause_turn":
-            break
-        messages.append({"role": "assistant", "content": msg.content})
-    return notes, verified
+        if msg.stop_reason == "max_tokens":
+            raise RuntimeError("The answer was cut off (max_tokens). Try a narrower skill.")
+        text = next(b.text for b in msg.content if getattr(b, "type", "") == "text")
+        return json.loads(text)
+
+    def research(self, skill: str, level: str, goal: str, log) -> tuple[str, dict[str, str], dict]:
+        messages = [{"role": "user", "content": research_prompt(skill, level, goal)}]
+        tools = [
+            {"type": "web_search_20260209", "name": "web_search", "max_uses": 12},
+            {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 6},
+        ]
+        verified: dict[str, str] = {}
+        notes = ""
+        for _ in range(6):  # resume paused server-tool turns a few times at most
+            msg = _stream(
+                self.client,
+                max_tokens=32000,
+                system=RESEARCH_SYSTEM,
+                tools=tools,
+                output_config={"effort": "high"},
+                messages=messages,
+            )
+            verified.update(collect_urls(msg.content))
+            notes += "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+            log(f"Research turn done; {len(verified)} source pages found so far")
+            if msg.stop_reason != "pause_turn":
+                break
+            messages.append({"role": "assistant", "content": msg.content})
+        return notes, verified, {}
 
 
-def plan(client, skill, level, goal, hours, notes, verified) -> dict:
-    url_list = "\n".join(f"- {v}" for v in verified.values())
-    user = (
-        f"Skill: {skill}\nCurrent level: {level or 'not stated'}\n"
-        f"Goal: {goal or 'not stated'}\nTime available: {hours} hours per week\n\n"
-        f"RESEARCH NOTES:\n{notes}\n\n"
-        f"VERIFIED URL LIST (the only URLs you may use):\n{url_list}"
-    )
-    msg = _stream(
-        client,
-        max_tokens=64000,
-        system=PLAN_SYSTEM,
-        output_config={
-            "effort": "high",
-            "format": {"type": "json_schema", "schema": ROADMAP_SCHEMA},
-        },
-        messages=[{"role": "user", "content": user}],
-    )
-    if msg.stop_reason == "max_tokens":
-        raise RuntimeError("Roadmap was cut off (max_tokens). Try a narrower skill.")
-    text = next(b.text for b in msg.content if getattr(b, "type", "") == "text")
-    return json.loads(text)
+# ---------------------------------------------------------------------------
+# Provider: Google Gemini (free tier)
+# ---------------------------------------------------------------------------
+# Checked against Google's docs on 2026-12-01: on the Gemini API free tier,
+# gemini-2.5-flash is "Free of charge" and "Grounding with Google Search" is
+# "Free of charge, up to 500 RPD" (shared with Flash-Lite). Newer Gemini 3.x
+# Flash models list grounding as "Not available" on the free tier, which is why
+# 2.5 Flash is the default. Override with the GEMINI_MODEL setting.
+# Free-tier prompts may be used by Google to improve its products.
+
+GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
+
+GEMINI_RESEARCH_SYSTEM = RESEARCH_SYSTEM.replace(
+    "using the web_search and web_fetch tools.", "using Google Search."
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # noqa: D401 - stop at the first hop
+        return None
+
+
+def resolve_redirect(url: str, timeout: float = 10.0) -> str | None:
+    """Gemini's grounding sources come back as Google redirect links
+    (vertexaisearch.cloud.google.com/grounding-api-redirect/...). Read the
+    first redirect's Location header to get the real page URL without loading
+    the page itself. Returns None if it can't be resolved."""
+    if "grounding-api-redirect" not in url:
+        return url
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": "roadmap-agent/1.0"})
+    try:
+        with opener.open(req, timeout=timeout):
+            return None  # no redirect at all
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            return e.headers.get("Location")
+        return None
+    except Exception:  # noqa: BLE001 - network problems just mean "unresolved"
+        return None
+
+
+class GeminiProvider:
+    key = "gemini"
+    label = "Free: Google Gemini"
+    env_key = "GEMINI_API_KEY"
+    search_note = ("Gemini makes one Google Search-grounded call. It usually finds fewer sources "
+                   "than Claude, so more links may end up UNVERIFIED. Free tier: about 500 grounded "
+                   "requests a day, and Google may use free-tier prompts to improve its products.")
+
+    def __init__(self, api_key: str | None = None, model: str | None = None):
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError:
+            sys.exit("Missing dependency: run  pip install -r requirements.txt")
+        self.types = types
+        self.model = model or os.environ.get("GEMINI_MODEL") or GEMINI_DEFAULT_MODEL
+        key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        self.client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=600_000))
+
+    def _generate(self, user: str, config):
+        from google.genai import errors
+        try:
+            resp = self.client.models.generate_content(model=self.model, contents=user, config=config)
+        except errors.APIError as e:
+            if e.code == 429:
+                raise RuntimeError(
+                    "Gemini's free-tier limit was reached (HTTP 429). Wait a minute, or until the "
+                    "daily quota resets (midnight Pacific time), or switch to the paid option."
+                ) from e
+            raise
+        if not resp.candidates:
+            raise RuntimeError("Gemini returned no answer (it may have blocked the request). Try rephrasing.")
+        return resp
+
+    def json_call(self, system: str, user: str, schema: dict, effort: str = "high") -> dict:
+        t = self.types
+        resp = self._generate(user, t.GenerateContentConfig(
+            system_instruction=system,
+            response_mime_type="application/json",
+            response_json_schema=_strip_additional_properties(schema),
+        ))
+        reason = str(resp.candidates[0].finish_reason or "")
+        if "MAX_TOKENS" in reason:
+            raise RuntimeError("The answer was cut off (max tokens). Try a narrower skill.")
+        try:
+            return json.loads(resp.text or "")
+        except json.JSONDecodeError as e:
+            raise RuntimeError("Gemini returned something that isn't valid JSON. Please try again.") from e
+
+    def research(self, skill: str, level: str, goal: str, log) -> tuple[str, dict[str, str], dict]:
+        from concurrent.futures import ThreadPoolExecutor
+        t = self.types
+        resp = self._generate(research_prompt(skill, level, goal), t.GenerateContentConfig(
+            system_instruction=GEMINI_RESEARCH_SYSTEM,
+            tools=[t.Tool(google_search=t.GoogleSearch())],
+        ))
+        notes = resp.text or ""
+        gm = resp.candidates[0].grounding_metadata
+        chunks = [c.web for c in (getattr(gm, "grounding_chunks", None) or []) if getattr(c, "web", None)]
+        log(f"Google Search returned {len(chunks)} source pages; resolving their real addresses")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            real = list(pool.map(lambda w: resolve_redirect(w.uri or ""), chunks))
+        verified: dict[str, str] = {}
+        for web, url in zip(chunks, real):
+            if url:
+                verified[normalize_url(url)] = f"{url} | {web.title}" if web.title else url
+        unresolved = sum(1 for u in real if not u)
+        if unresolved:
+            log(f"{unresolved} source address(es) could not be resolved and were left out")
+        extras = {}
+        entry = getattr(gm, "search_entry_point", None)
+        if entry and entry.rendered_content:
+            # Google's terms ask apps to show these "Search Suggestions" with grounded results.
+            extras["search_suggestions_html"] = entry.rendered_content
+        return notes, verified, extras
+
+
+PROVIDERS = {"gemini": GeminiProvider, "claude": ClaudeProvider}
+
+
+# ---------------------------------------------------------------------------
+# The pipeline (used by both the CLI and the web app)
+# ---------------------------------------------------------------------------
+
+def interpret_request(provider, text: str) -> dict:
+    """Turn a free-text request ("I'm a teacher and want to learn...") into fields."""
+    out = provider.json_call(INTAKE_SYSTEM, text, INTAKE_SCHEMA, effort="low")
+    for key in ["skill", "current_level", "goal", "question"]:
+        out[key] = str(out.get(key) or "").strip()
+    try:
+        out["hours_per_week"] = float(out.get("hours_per_week") or 0)
+    except (TypeError, ValueError):
+        out["hours_per_week"] = 0.0
+    out["needs_clarification"] = bool(out.get("needs_clarification")) or not out["skill"]
+    return out
+
+
+def plan(provider, skill, level, goal, hours, notes, verified) -> dict:
+    roadmap = provider.json_call(PLAN_SYSTEM, plan_prompt(skill, level, goal, hours, notes, verified),
+                                 ROADMAP_SCHEMA)
+    return _check_roadmap(roadmap)
+
+
+def build_roadmap(provider, skill, level, goal, hours, check_links, log) -> tuple[dict, dict]:
+    """Research -> plan -> verify. Returns (roadmap, extras)."""
+    log("Searching the web for resources")
+    notes, verified, extras = provider.research(skill, level, goal, log)
+    if not verified:
+        log("Warning: no sources were found, so every link will be marked UNVERIFIED")
+    log("Building the 1-hour tasks")
+    roadmap = plan(provider, skill, level, goal, hours, notes, verified)
+    log("Checking links")
+    roadmap = verify(roadmap, verified, check_links, log)
+    roadmap["_sources_found"] = sorted(verified.values())
+    roadmap["_engine"] = {"provider": provider.key, "model": provider.model}
+    return roadmap, extras
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +589,7 @@ def render_markdown(roadmap: dict, meta: dict) -> str:
     v = roadmap["_verification"]
     out = [f"# {roadmap['title']}", ""]
     out += [
-        f"*Generated {meta['date']} by the Learning Roadmap Agent ({MODEL}).*", "",
+        f"*Generated {meta['date']} by the Learning Roadmap Agent ({meta.get('model', MODEL)}).*", "",
         f"**Starting point:** {roadmap['starting_level']}  ",
         f"**Target:** {roadmap['target_outcome']}  ",
         f"**Size:** {len(tasks)} tasks, about {total_hours:.0f} hours; "
@@ -410,7 +674,7 @@ def render_pdf(roadmap: dict, meta: dict, path: Path) -> None:
     total_hours = sum(t["minutes"] for _, _, t in tasks) / 60
     v = roadmap["_verification"]
     story = [P(roadmap["title"], "h1"),
-             P(f"Generated {meta['date']} by the Learning Roadmap Agent ({MODEL})", "small"),
+             P(f"Generated {meta['date']} by the Learning Roadmap Agent ({meta.get('model', MODEL)})", "small"),
              Spacer(1, 4 * mm),
              P(f"Starting point: {roadmap['starting_level']}"),
              P(f"Target: {roadmap['target_outcome']}"),
@@ -504,7 +768,7 @@ def render_docx(roadmap: dict, meta: dict, path: Path) -> None:
     doc = Document()
     doc.styles["Normal"].font.size = Pt(10.5)
     doc.add_heading(roadmap["title"], level=0)
-    note = doc.add_paragraph(f"Generated {meta['date']} by the Learning Roadmap Agent ({MODEL})")
+    note = doc.add_paragraph(f"Generated {meta['date']} by the Learning Roadmap Agent ({meta.get('model', MODEL)})")
     note.runs[0].font.color.rgb = RGBColor(0x80, 0x80, 0x80)
     for label, val in [("Starting point", roadmap["starting_level"]),
                        ("Target", roadmap["target_outcome"]),
@@ -604,37 +868,49 @@ def save_outputs(roadmap: dict, meta: dict, out_dir: Path, skill: str, formats: 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Build a 1-hour-task learning roadmap for any skill.")
-    ap.add_argument("skill", help='What to learn or upgrade, e.g. "Kubernetes" or "public speaking"')
+    ap.add_argument("skill", nargs="?", default="",
+                    help='What to learn or upgrade, e.g. "Kubernetes" or "public speaking"')
+    ap.add_argument("--ask", help='Describe it in your own words instead, e.g. '
+                    '"I teach maths and want to learn Python for data analysis, 5 hours a week"')
+    ap.add_argument("--provider", choices=sorted(PROVIDERS), default="gemini",
+                    help="gemini = free tier (GEMINI_API_KEY), claude = paid (ANTHROPIC_API_KEY)")
     ap.add_argument("--level", default="", help="Your current level / background")
     ap.add_argument("--goal", default="", help="What you want to be able to do at the end")
-    ap.add_argument("--hours-per-week", type=float, default=5, help="Time you can spend per week")
+    ap.add_argument("--hours-per-week", type=float, default=0, help="Time you can spend per week (default 5)")
     ap.add_argument("--out", default="roadmaps", help="Output folder (default: ./roadmaps)")
     ap.add_argument("--formats", default="md,pdf,docx,json", help="Any of md,pdf,docx,json")
     ap.add_argument("--check-links", action="store_true", help="Also test every link live")
-    ap.add_argument("--from-json", help="Re-render an existing roadmap JSON without calling Claude")
+    ap.add_argument("--from-json", help="Re-render an existing roadmap JSON without calling any API")
     args = ap.parse_args(argv)
     log = lambda m: print(m, file=sys.stderr)  # noqa: E731
     formats = {f.strip() for f in args.formats.split(",") if f.strip()}
-    meta = {"date": dt.date.today().isoformat(), "hours": args.hours_per_week,
-            "live": args.check_links}
+    skill, level, goal, hours = args.skill, args.level, args.goal, args.hours_per_week
 
     if args.from_json:
         roadmap = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+        model = roadmap.get("_engine", {}).get("model", MODEL)
+        skill = skill or roadmap.get("title", "roadmap")
     else:
-        if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-            log("Note: ANTHROPIC_API_KEY is not set; trying other saved credentials (ant auth login).")
-        client = _client()
-        log(f"1/3 Researching resources for: {args.skill}")
-        notes, verified = research(client, args.skill, args.level, args.goal, log)
-        if not verified:
-            log("  Warning: web search returned no sources; links will all be UNVERIFIED.")
-        log("2/3 Building the 1-hour-task roadmap")
-        roadmap = plan(client, args.skill, args.level, args.goal, args.hours_per_week, notes, verified)
-        log("3/3 Verifying links")
-        roadmap = verify(roadmap, verified, args.check_links, log)
-        roadmap["_sources_found"] = sorted(verified.values())
+        if not (skill or args.ask):
+            ap.error("give a skill, or describe what you want with --ask")
+        provider = PROVIDERS[args.provider]()
+        if args.ask:
+            req = interpret_request(provider, args.ask)
+            if req["needs_clarification"]:
+                log(f"Need a bit more detail: {req['question'] or 'what skill do you want to learn?'}")
+                return 2
+            skill = skill or req["skill"]
+            level = level or req["current_level"]
+            goal = goal or req["goal"]
+            hours = hours or req["hours_per_week"]
+        hours = hours or 5
+        log(f"Using {provider.label} ({provider.model})")
+        roadmap, _ = build_roadmap(provider, skill, level, goal, hours, args.check_links, log)
+        model = provider.model
 
-    for p in save_outputs(roadmap, meta, Path(args.out), args.skill, formats):
+    meta = {"date": dt.date.today().isoformat(), "hours": hours or 5,
+            "live": args.check_links, "model": model}
+    for p in save_outputs(roadmap, meta, Path(args.out), skill, formats):
         print(p)
     v = roadmap.get("_verification", {})
     if v.get("unverified"):
