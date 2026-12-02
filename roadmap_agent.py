@@ -330,6 +330,8 @@ class ClaudeProvider:
     search_note = ("Claude runs up to 12 web searches and 6 page fetches. Every link is checked "
                    "against the pages it really found.")
 
+    description = MODEL
+
     def __init__(self, api_key: str | None = None):
         self.client = _client(api_key)
 
@@ -375,14 +377,36 @@ class ClaudeProvider:
 # ---------------------------------------------------------------------------
 # Provider: Google Gemini (free tier)
 # ---------------------------------------------------------------------------
-# Checked against Google's docs on 2026-12-01: on the Gemini API free tier,
-# gemini-2.5-flash is "Free of charge" and "Grounding with Google Search" is
-# "Free of charge, up to 500 RPD" (shared with Flash-Lite). Newer Gemini 3.x
-# Flash models list grounding as "Not available" on the free tier, which is why
-# 2.5 Flash is the default. Override with the GEMINI_MODEL setting.
+# Checked against Google's docs on 2026-12-01 (pricing, models, deprecations
+# and changelog pages):
+#   * gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite: "Stable", input
+#     and output "Free of charge" on the free tier, BUT "Grounding with Google
+#     Search" is "Not available" on the free tier.
+#   * gemini-2.5-flash: free, and grounding is "Free of charge, up to 500 RPD"
+#     (shared with Flash-Lite). Not deprecated; "No shutdown date announced".
+#   * gemini-4-hydrogen: listed as Stable, but it has no section on the pricing
+#     page, so I could not confirm it is free.
+# So the app writes the roadmap with the newest free model and does the web
+# search step with 2.5 Flash, the newest model with free Google Search. Both can
+# be changed with GEMINI_MODEL / GEMINI_SEARCH_MODEL or in the web app.
 # Free-tier prompts may be used by Google to improve its products.
 
-GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
+GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
+GEMINI_DEFAULT_SEARCH_MODEL = "gemini-2.5-flash"
+
+# model id -> short note shown in the web app
+GEMINI_MODELS = {
+    "gemini-3.8-flash": "Newest Flash, free tier (recommended)",
+    "gemini-3.6-flash": "Free tier",
+    "gemini-3.5-flash-lite": "Fastest, free tier, simpler plans",
+    "gemini-4-hydrogen": "Most capable, but I could not confirm it is free",
+    "gemini-2.5-flash": "Older, free tier",
+}
+GEMINI_SEARCH_MODELS = {
+    "gemini-2.5-flash": "Free Google Search, up to 500 searches a day (recommended)",
+    "gemini-2.5-flash-lite": "Free Google Search, shares the same 500 a day",
+    "gemini-3.8-flash": "Google Search NOT free on the free tier; needs billing set up",
+}
 
 GEMINI_RESEARCH_SYSTEM = RESEARCH_SYSTEM.replace(
     "using the web_search and web_fetch tools.", "using Google Search."
@@ -418,11 +442,13 @@ class GeminiProvider:
     key = "gemini"
     label = "Free: Google Gemini"
     env_key = "GEMINI_API_KEY"
-    search_note = ("Gemini makes one Google Search-grounded call. It usually finds fewer sources "
-                   "than Claude, so more links may end up UNVERIFIED. Free tier: about 500 grounded "
-                   "requests a day, and Google may use free-tier prompts to improve its products.")
+    search_note = ("The newest free Gemini model writes the plan; Gemini 2.5 Flash does the Google "
+                   "search, because Google only gives free search to 2.5 models. It finds fewer "
+                   "sources than Claude, so more links may end up UNVERIFIED. Google may use "
+                   "free-tier prompts to improve its products.")
 
-    def __init__(self, api_key: str | None = None, model: str | None = None):
+    def __init__(self, api_key: str | None = None, model: str | None = None,
+                 search_model: str | None = None):
         try:
             from google import genai
             from google.genai import types
@@ -430,18 +456,32 @@ class GeminiProvider:
             sys.exit("Missing dependency: run  pip install -r requirements.txt")
         self.types = types
         self.model = model or os.environ.get("GEMINI_MODEL") or GEMINI_DEFAULT_MODEL
+        self.search_model = (search_model or os.environ.get("GEMINI_SEARCH_MODEL")
+                             or GEMINI_DEFAULT_SEARCH_MODEL)
         key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         self.client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=600_000))
 
-    def _generate(self, user: str, config):
+    @property
+    def description(self) -> str:
+        return f"{self.model}, search by {self.search_model}"
+
+    def _generate(self, user: str, config, model: str | None = None):
         from google.genai import errors
+        model = model or self.model
         try:
-            resp = self.client.models.generate_content(model=self.model, contents=user, config=config)
+            resp = self.client.models.generate_content(model=model, contents=user, config=config)
         except errors.APIError as e:
             if e.code == 429:
                 raise RuntimeError(
-                    "Gemini's free-tier limit was reached (HTTP 429). Wait a minute, or until the "
-                    "daily quota resets (midnight Pacific time), or switch to the paid option."
+                    f"Gemini's free-tier limit for {model} was reached (HTTP 429). Wait a minute, "
+                    "or until the daily quota resets (midnight Pacific time), pick another model "
+                    "in the sidebar, or switch to the paid option."
+                ) from e
+            if e.code in (400, 403, 404):
+                raise RuntimeError(
+                    f"Gemini refused the request to {model} (HTTP {e.code}: {e.message}). This model "
+                    "may not be available on your plan, or may not allow Google Search on the free "
+                    "tier. Pick another model in the sidebar."
                 ) from e
             raise
         if not resp.candidates:
@@ -466,10 +506,11 @@ class GeminiProvider:
     def research(self, skill: str, level: str, goal: str, log) -> tuple[str, dict[str, str], dict]:
         from concurrent.futures import ThreadPoolExecutor
         t = self.types
+        log(f"Searching Google with {self.search_model}")
         resp = self._generate(research_prompt(skill, level, goal), t.GenerateContentConfig(
             system_instruction=GEMINI_RESEARCH_SYSTEM,
             tools=[t.Tool(google_search=t.GoogleSearch())],
-        ))
+        ), model=self.search_model)
         notes = resp.text or ""
         gm = resp.candidates[0].grounding_metadata
         chunks = [c.web for c in (getattr(gm, "grounding_chunks", None) or []) if getattr(c, "web", None)]
@@ -491,7 +532,134 @@ class GeminiProvider:
         return notes, verified, extras
 
 
-PROVIDERS = {"gemini": GeminiProvider, "claude": ClaudeProvider}
+# ---------------------------------------------------------------------------
+# Provider: OpenRouter free models
+# ---------------------------------------------------------------------------
+# Checked against OpenRouter's docs on 2026-12-01:
+#   * Free (":free") models: 20 requests/minute and 50 requests/day, or 1000/day
+#     once an account has bought at least 10 credits (docs FAQ and limits page).
+#   * OpenRouter's web search is billed "even with free models", so this engine
+#     does NOT search the web itself. If a Gemini key is also set, it borrows the
+#     free Gemini Google Search step for its sources; otherwise it writes the plan
+#     from the model's own knowledge and every link is marked UNVERIFIED.
+#   * Structured outputs are "supported by select models", so the app asks for a
+#     JSON schema first and falls back to plain JSON instructions if refused.
+# The model list below is a judgment call: the largest general-purpose free
+# models on OpenRouter's free collection page that day. OpenRouter itself says
+# its rankings "reflect adoption, not model quality", and I found no free
+# DeepSeek model there. Free models come and go; set OPENROUTER_MODEL to change.
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+OPENROUTER_MODELS = {
+    "nvidia/nemotron-3-ultra-550b-a55b:free": "NVIDIA Nemotron 3 Ultra, 1M context (recommended)",
+    "particle-ai/particle-1:free": "Particle-1, coding-focused, 1M context",
+    "google/gemma-4-31b-it:free": "Google Gemma 4 31B, 262K context",
+}
+
+
+def _extract_json(text: str) -> dict:
+    """Parse JSON from a model reply that may be wrapped in ``` fences or prose."""
+    text = (text or "").strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise RuntimeError("The model did not return JSON. Please try again or pick another model.")
+    try:
+        return json.loads(text[start:end + 1])
+    except json.JSONDecodeError as e:
+        raise RuntimeError("The model returned broken JSON. Please try again or pick another model.") from e
+
+
+class OpenRouterProvider:
+    key = "openrouter"
+    label = "Free: OpenRouter open models"
+    env_key = "OPENROUTER_API_KEY"
+    search_note = ("Free open models (such as NVIDIA Nemotron) through OpenRouter. They have no free "
+                   "web search, so sources come from the Gemini search step if a Gemini key is set; "
+                   "without one, every link is UNVERIFIED. Limit: 50 requests a day on a new account.")
+
+    def __init__(self, api_key: str | None = None, model: str | None = None, search_provider=None):
+        self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY", "")
+        if not self.api_key:
+            raise RuntimeError("OPENROUTER_API_KEY is not set.")
+        self.model = model or os.environ.get("OPENROUTER_MODEL") or OPENROUTER_DEFAULT_MODEL
+        self.search_provider = search_provider
+
+    @property
+    def description(self) -> str:
+        if self.search_provider:
+            return f"{self.model}, search by {self.search_provider.search_model}"
+        return f"{self.model}, no web search"
+
+    def _chat(self, system: str, user: str, response_format: dict | None = None) -> str:
+        body = {"model": self.model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        if response_format:
+            body["response_format"] = response_format
+        req = urllib.request.Request(
+            OPENROUTER_URL, data=json.dumps(body).encode(), method="POST",
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json",
+                     "X-OpenRouter-Title": "Learning Roadmap Agent"})
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                data = json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            if e.code == 429:
+                raise RuntimeError(
+                    f"OpenRouter's free limit was reached for {self.model} (HTTP 429). New accounts "
+                    "get 50 free requests a day. Try again later or pick another engine.") from e
+            raise _OpenRouterHTTPError(e.code, detail) from e
+        if "error" in data:
+            raise _OpenRouterHTTPError(data["error"].get("code", 0), str(data["error"])[:300])
+        try:
+            return data["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as e:
+            raise RuntimeError("OpenRouter returned an empty answer. Please try again.") from e
+
+    def json_call(self, system: str, user: str, schema: dict, effort: str = "high") -> dict:
+        fmt = {"type": "json_schema", "json_schema": {"name": "result", "strict": True, "schema": schema}}
+        if not getattr(self, "_no_schema", False):
+            try:
+                return _extract_json(self._chat(system, user, fmt))
+            except _OpenRouterHTTPError as e:
+                if e.code not in (400, 404, 422):
+                    raise RuntimeError(f"OpenRouter error {e.code}: {e.detail}") from e
+                self._no_schema = True
+        # Model doesn't accept structured outputs: ask for JSON in words instead.
+        system2 = (system + "\n\nReply with ONLY a JSON object (no prose, no code fences) that "
+                   "matches this JSON schema:\n" + json.dumps(schema))
+        try:
+            return _extract_json(self._chat(system2, user))
+        except _OpenRouterHTTPError as e:
+            raise RuntimeError(f"OpenRouter error {e.code}: {e.detail}") from e
+
+    def research(self, skill: str, level: str, goal: str, log) -> tuple[str, dict[str, str], dict]:
+        if self.search_provider:
+            return self.search_provider.research(skill, level, goal, log)
+        log("No web search for this engine (no Gemini key set); links will be UNVERIFIED")
+        system = (RESEARCH_SYSTEM.split("Rules:")[0]
+                  + "You have NO web access. Describe the sub-skills in a sensible order and the "
+                    "kinds of resources to use. Name well-known resources only if you are sure "
+                    "they exist, and do not write any URLs.")
+        try:
+            notes = self._chat(system, research_prompt(skill, level, goal))
+        except _OpenRouterHTTPError as e:
+            raise RuntimeError(f"OpenRouter error {e.code}: {e.detail}") from e
+        return notes, {}, {}
+
+
+class _OpenRouterHTTPError(Exception):
+    def __init__(self, code, detail):
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+
+
+PROVIDERS = {"gemini": GeminiProvider, "openrouter": OpenRouterProvider, "claude": ClaudeProvider}
 
 
 # ---------------------------------------------------------------------------
@@ -528,7 +696,7 @@ def build_roadmap(provider, skill, level, goal, hours, check_links, log) -> tupl
     log("Checking links")
     roadmap = verify(roadmap, verified, check_links, log)
     roadmap["_sources_found"] = sorted(verified.values())
-    roadmap["_engine"] = {"provider": provider.key, "model": provider.model}
+    roadmap["_engine"] = {"provider": provider.key, "model": provider.description}
     return roadmap, extras
 
 
@@ -873,7 +1041,12 @@ def main(argv=None) -> int:
     ap.add_argument("--ask", help='Describe it in your own words instead, e.g. '
                     '"I teach maths and want to learn Python for data analysis, 5 hours a week"')
     ap.add_argument("--provider", choices=sorted(PROVIDERS), default="gemini",
-                    help="gemini = free tier (GEMINI_API_KEY), claude = paid (ANTHROPIC_API_KEY)")
+                    help="gemini = free (GEMINI_API_KEY), openrouter = free open models "
+                         "(OPENROUTER_API_KEY), claude = paid (ANTHROPIC_API_KEY)")
+    ap.add_argument("--model", help="Model that writes the plan (gemini default "
+                    f"{GEMINI_DEFAULT_MODEL}, openrouter default {OPENROUTER_DEFAULT_MODEL})")
+    ap.add_argument("--search-model",
+                    help=f"Gemini model that does Google Search (default {GEMINI_DEFAULT_SEARCH_MODEL})")
     ap.add_argument("--level", default="", help="Your current level / background")
     ap.add_argument("--goal", default="", help="What you want to be able to do at the end")
     ap.add_argument("--hours-per-week", type=float, default=0, help="Time you can spend per week (default 5)")
@@ -893,7 +1066,14 @@ def main(argv=None) -> int:
     else:
         if not (skill or args.ask):
             ap.error("give a skill, or describe what you want with --ask")
-        provider = PROVIDERS[args.provider]()
+        has_gemini = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+        if args.provider == "gemini":
+            provider = GeminiProvider(model=args.model, search_model=args.search_model)
+        elif args.provider == "openrouter":
+            search = GeminiProvider(search_model=args.search_model) if has_gemini else None
+            provider = OpenRouterProvider(model=args.model, search_provider=search)
+        else:
+            provider = PROVIDERS[args.provider]()
         if args.ask:
             req = interpret_request(provider, args.ask)
             if req["needs_clarification"]:
@@ -904,9 +1084,9 @@ def main(argv=None) -> int:
             goal = goal or req["goal"]
             hours = hours or req["hours_per_week"]
         hours = hours or 5
-        log(f"Using {provider.label} ({provider.model})")
+        log(f"Using {provider.label} ({provider.description})")
         roadmap, _ = build_roadmap(provider, skill, level, goal, hours, args.check_links, log)
-        model = provider.model
+        model = provider.description
 
     meta = {"date": dt.date.today().isoformat(), "hours": hours or 5,
             "live": args.check_links, "model": model}

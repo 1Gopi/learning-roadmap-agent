@@ -6,22 +6,40 @@ in about one hour, and saves it as **Markdown, PDF, Word (.docx) and JSON**.
 
 It runs as a chat-style web page (Streamlit) or from the command line.
 
-## Two engines: free and paid
+## Three engines: two free, one paid
 
-| | Free: Google Gemini | Paid: Claude |
-|---|---|---|
-| Model | `gemini-2.5-flash` (change with `GEMINI_MODEL`) | `claude-opus-5-5` |
-| Web research | One call with Grounding with Google Search | Up to 12 web searches and 6 page fetches |
-| Cost | Free tier of the Gemini API | Billed to your Anthropic API key |
-| Limits | Google lists free grounding as "up to 500 RPD" (requests per day) for 2.5 Flash, shared with Flash-Lite | Your Anthropic spend limit |
-| Privacy | Google's pricing page says free-tier content is "used to improve our products" | Paid API |
-| Quality | **Weaker.** Fewer sources are found, so more links can end up UNVERIFIED | Stronger research |
+| | Free: Google Gemini | Free: OpenRouter open models | Paid: Claude |
+|---|---|---|---|
+| Writes the plan | `gemini-3.8-flash` (pick 3.6 Flash, 3.5 Flash-Lite, 4 Hydrogen or 2.5 Flash in the sidebar) | `nvidia/nemotron-3-ultra-550b-a55b:free` (or Particle-1, Gemma 4 31B) | `claude-opus-5-5` |
+| Web search | `gemini-2.5-flash` with Google Search | Borrows the Gemini search step if a Gemini key is set; otherwise **none** | Up to 12 searches + 6 page fetches |
+| Free limits | Google lists 2.5 Flash search as "up to 500 RPD" (requests per day) | 50 requests/day (1000/day after buying 10 credits) | Billed per use |
+| Privacy | Google: free-tier content "used to improve our products" | Depends on the model's provider; see OpenRouter's privacy settings | Paid API |
+| Link quality | Medium | Medium with a Gemini key; **all links UNVERIFIED without one** | Best |
 
-The Gemini figures were read from Google's pricing page on 2026-12-01. Free
-tiers change often, so check https://ai.google.dev/gemini-api/docs/pricing
-before relying on them. On that date Google listed grounding as "Not
-available" on the free tier for its newer Gemini 3.x Flash models, which is
-why the app defaults to 2.5 Flash.
+**Why two Gemini models?** On 2026-12-01 Google's pricing page listed the newest
+models (3.8 Flash, 3.6 Flash, 3.5 Flash-Lite) as free, but "Grounding with
+Google Search" as "Not available" on their free tier. 2.5 Flash still has free
+search. So the newest model writes the plan, and 2.5 Flash does the search.
+
+**What I verified on official pages (2026-12-01) and what I couldn't:**
+- Verified: model IDs and "Stable" status of `gemini-3.8-flash`,
+  `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-4-hydrogen`; free-tier
+  prices and search availability above; 2.5 Flash is "not deprecated" with "No
+  shutdown date announced".
+- Not found: any notice that 2.5 Flash or 2.5 Pro "auto-route" to 3.8 Flash
+  from December 1, 2026. Google's changelog only says 3.7 Flash routes to 3.8
+  Flash and 3.5 Flash routes to 3.6 Flash.
+- Not confirmed: that `gemini-4-hydrogen` is free. It has no section on the
+  pricing page. It's in the list, labelled as unconfirmed.
+- OpenRouter: model IDs from its free-models page. OpenRouter says its
+  rankings "reflect adoption, not model quality", so "best" here is my pick of
+  the largest general models there. I found no free DeepSeek model on that page.
+- ChatGPT and Claude.ai chat plans can't power this app: both companies say
+  chat plans and the API are billed separately, and their free plans get no
+  API credits.
+
+Free tiers change often. Re-check https://ai.google.dev/gemini-api/docs/pricing
+and https://openrouter.ai/docs/api_reference/limits before relying on them.
 
 ## How it works
 
@@ -43,17 +61,31 @@ why the app defaults to 2.5 Flash.
 
 ## Step by step on your Mac
 
-### 1. Get a free Gemini API key
+### 1. Get your API keys
 
+Treat every key like a password: never paste it into chat, email or code.
+
+**Gemini (free, recommended first)**
 1. Open https://aistudio.google.com/apikey and sign in with your Google account.
 2. Accept the terms if asked. Google says new users get a default project and
    API key automatically; otherwise click **Create API key**.
-3. Copy the key. Treat it like a password: never paste it into chat or commit it to git.
+3. Copy the key. One key works for every Gemini model.
 
-I could not confirm from Google's API-key page whether a billing account is
-needed for the free tier. The rate-limits page lists the free tier as needing
-an "Active project or free trial". If AI Studio asks for billing, stop and
-check the pricing page first.
+I could not confirm from Google's API-key page whether billing is needed for
+the free tier. If AI Studio asks for billing, stop and check the pricing page.
+
+**OpenRouter (free, optional)**
+1. Sign up at https://openrouter.ai.
+2. Open https://openrouter.ai/keys and create a key. Give it a name and set a
+   credit limit (OpenRouter recommends one on every key).
+3. Copy the key (it starts with `sk-or-v1-`).
+
+I could not confirm whether OpenRouter needs a card to create a key. A new
+account gets 50 free-model requests a day; each roadmap uses about 3.
+
+**Claude (paid, optional)**: create a key in the Claude Console (Anthropic's
+developer site). Claude's help center says chat plans and the API are billed
+separately; only Max, Ultra and Team chat plans include monthly API credits.
 
 ### 2. Run it on your Mac first (optional but recommended)
 
@@ -65,7 +97,7 @@ cd learning-roadmap-agent
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .streamlit/secrets.toml.example .streamlit/secrets.toml
-open -e .streamlit/secrets.toml      # paste your key and choose a password, then save
+open -e .streamlit/secrets.toml      # paste your keys and choose a password, then save
 streamlit run streamlit_app.py
 ```
 
@@ -87,8 +119,9 @@ https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deplo
    In **Secrets**, paste:
    ```toml
    GEMINI_API_KEY = "your-gemini-key"
+   OPENROUTER_API_KEY = "sk-or-v1-..."   # optional
    APP_PASSWORD = "a-password-you-share-with-friends"
-   # ANTHROPIC_API_KEY = "sk-ant-..."   # only if you also want the paid engine
+   # ANTHROPIC_API_KEY = "sk-ant-..."    # only if you also want the paid engine
    ```
    Click **Save**, then **Deploy**. The first start takes a few minutes.
 6. Share the app link **and the password** with people you trust.
@@ -97,7 +130,7 @@ To change secrets later: in your Streamlit workspace click the three-dot menu
 next to the app, then **Settings**, then the **Secrets** tab, edit, **Save**.
 
 **Keep the password set.** Anyone who gets in uses your Gemini quota (and your
-Anthropic credit, if you added that key). The app only shows the engines whose
+OpenRouter and Anthropic limits, if you added those keys). The app only shows the engines whose
 key you added.
 
 ## Command line
@@ -113,16 +146,23 @@ python roadmap_agent.py --provider claude "Python for data analysis" \
   --hours-per-week 6 --check-links
 ```
 
-Options: `--provider gemini|claude` (default gemini), `--out FOLDER`,
+With OpenRouter: `python roadmap_agent.py --provider openrouter --ask "..."`
+(set `OPENROUTER_API_KEY`, and `GEMINI_API_KEY` too if you want verified links).
+
+Options: `--provider gemini|openrouter|claude` (default gemini),
+`--model` (model that writes the plan), `--search-model` (Gemini search model), `--out FOLDER`,
 `--formats md,pdf,docx,json`, `--from-json FILE` (re-render a saved roadmap
 without calling any API).
 
 ## Known limits
 
-- **Untested against the live APIs.** I had no Gemini or Anthropic key in the
-  build environment. The Gemini path was tested with the real `google-genai`
-  SDK types and mocked responses, and the redirect resolving against a local
-  test server. The first real run may show problems I could not see.
+- **Untested against the live APIs.** I had no Gemini, OpenRouter or
+  Anthropic key in the build environment. The Gemini path was tested with the
+  real `google-genai` SDK types and mocked responses; OpenRouter against a
+  local fake server; redirect resolving against a local test server. The
+  first real run may show problems I could not see.
+- Some OpenRouter free models may not accept structured outputs. The app then
+  asks for JSON in plain words and parses it, which is less reliable.
 - I could not confirm that Gemini's `response_json_schema` accepts
   `additionalProperties`, so the app removes that keyword for Gemini and checks
   the result itself.
